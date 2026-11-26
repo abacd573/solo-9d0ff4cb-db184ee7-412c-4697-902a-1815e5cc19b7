@@ -11,6 +11,10 @@ Stdlib only.  The scenarios are flags and can be combined:
   --noisy-teardown     on SIGTERM, emit far more than 32 KiB on BOTH stdout
                        and stderr while shutting down (exercises continued
                        log reading during the wait and tail truncation)
+  --chatty             emit a continuous high-volume stream for the whole
+                       lifetime (a line on stdout every tick plus a periodic
+                       stderr line), exercising multiplexer fairness while a
+                       build is flooding its pipes
   --duration N         natural lifetime in seconds (default 60)
   --child              internal: run as the long-lived child role
 
@@ -29,6 +33,11 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--main-exits-early", action="store_true")
     p.add_argument("--ignore-term", action="store_true")
     p.add_argument("--noisy-teardown", action="store_true")
+    p.add_argument(
+        "--chatty",
+        action="store_true",
+        help="continuously flood stdout (and periodically stderr) while alive",
+    )
     p.add_argument("--duration", type=float, default=60.0)
     p.add_argument("--child", action="store_true")
     p.add_argument("--teardown-lines", type=int, default=4000)
@@ -72,6 +81,24 @@ def run_long_lived(args: argparse.Namespace, state: dict) -> None:
     # Emit a line immediately so callers can confirm this role is alive and
     # its output is being drained without waiting for the first tick.
     log("role active; entering work loop")
+    if args.chatty:
+        # Continuous output for the whole lifetime: tight ticks keep the pipe
+        # almost permanently readable, which is exactly the "one build keeps
+        # flooding" condition the shared two-thread log pump must stay fair
+        # under.  stderr gets a periodic line so both streams are exercised.
+        log("chatty mode: continuous output enabled")
+        seq = 0
+        while time.monotonic() < deadline and not state["terminated"]:
+            print(f"chatty-stdout seq={seq:08d}: " + "a" * 96, flush=True)
+            if seq % 50 == 0:
+                print(
+                    f"chatty-stderr seq={seq:08d}: " + "b" * 96,
+                    file=sys.stderr,
+                    flush=True,
+                )
+            seq += 1
+            time.sleep(0.01)
+        return
     while time.monotonic() < deadline and not state["terminated"]:
         if heartbeat % 4 == 0:
             log(f"working... heartbeat={heartbeat}")
@@ -91,7 +118,7 @@ def main() -> int:
 
     if not ARGS.child and ARGS.main_exits_early:
         child_cmd = [sys.executable, __file__, "--child", "--duration", str(ARGS.duration)]
-        for flag in ("--ignore-term", "--noisy-teardown"):
+        for flag in ("--ignore-term", "--noisy-teardown", "--chatty"):
             if getattr(ARGS, flag.lstrip("-").replace("-", "_")):
                 child_cmd.append(flag)
         child = subprocess.Popen(child_cmd)

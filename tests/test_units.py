@@ -1,5 +1,4 @@
 """Unit tests for the tail buffer and procfs group helpers."""
-import os
 import sys
 from pathlib import Path
 
@@ -53,6 +52,30 @@ def test_tailbuffer_many_tiny_chunks_preserve_order():
     assert len(data) == 10
     # Last ten appended bytes, in order.
     assert data == bytes(65 + (i % 26) for i in range(10, 20))
+
+
+def test_tailbuffer_incomplete_keeps_retained_bytes():
+    buf = TailBuffer(max_bytes=100)
+    buf.append(b"partial output before failure")
+    assert buf.status() == (False, None)
+    buf.mark_incomplete(error="Bad file descriptor")
+    data, total = buf.snapshot()
+    # Bytes already read survive; only the completeness flag changes.
+    assert data == b"partial output before failure"
+    assert total == len(data)
+    incomplete, error = buf.status()
+    assert incomplete is True
+    assert "Bad file descriptor" in error
+
+
+def test_tailbuffer_mark_incomplete_then_more_data():
+    buf = TailBuffer(max_bytes=100)
+    buf.append(b"before")
+    buf.mark_incomplete(error="boom")
+    buf.append(b"after")
+    data, _ = buf.snapshot()
+    assert data == b"beforeafter"
+    assert buf.status()[0] is True
 
 
 def test_group_pids_detects_own_new_session():

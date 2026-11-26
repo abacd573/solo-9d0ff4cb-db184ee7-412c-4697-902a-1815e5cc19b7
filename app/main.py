@@ -10,11 +10,11 @@ from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field
 
 from .build import (
-    CANCELLED,
     TERMINAL_STATES,
     Build,
     BuildManager,
 )
+from .buffers import TailBuffer
 from .reaper import Reaper
 
 logger = logging.getLogger("buildsvc")
@@ -28,13 +28,16 @@ SCENARIO_FLAGS = {
     "main-exits-early": "--main-exits-early",
     "ignore-term": "--ignore-term",
     "noisy-teardown": "--noisy-teardown",
+    "chatty": "--chatty",
 }
 
 
 class StartRequest(BaseModel):
     scenarios: list[str] = Field(
         default_factory=list,
-        description="Subset of: main-exits-early, ignore-term, noisy-teardown",
+        description=(
+            "Subset of: main-exits-early, ignore-term, noisy-teardown, chatty"
+        ),
     )
     duration: float = Field(default=60.0, ge=0.1, le=3600.0)
     grace_seconds: float = Field(default=DEFAULT_GRACE, ge=0.0, le=MAX_GRACE)
@@ -152,20 +155,26 @@ def create_app() -> FastAPI:
         out_bytes, out_total = build.stdout.snapshot()
         err_bytes, err_total = build.stderr.snapshot()
 
-        def entry(buf_bytes: bytes, total: int) -> dict:
+        def entry(buf: TailBuffer, buf_bytes: bytes, total: int) -> dict:
+            incomplete, error_text = buf.status()
             return {
                 "text": buf_bytes.decode("utf-8", errors="replace"),
                 "retained_bytes": len(buf_bytes),
                 "total_bytes": total,
                 "truncated": total > len(buf_bytes),
                 "limit_bytes": build.stdout.max_bytes,
+                # False when the pipe could not be read to EOF (read error):
+                # the retained tail still contains everything read beforehand.
+                "complete": not incomplete,
+                "incomplete": incomplete,
+                "error": error_text,
             }
 
         resp: dict = {"build_id": build_id, "state": build.state}
         if stream in ("all", "stdout"):
-            resp["stdout"] = entry(out_bytes, out_total)
+            resp["stdout"] = entry(build.stdout, out_bytes, out_total)
         if stream in ("all", "stderr"):
-            resp["stderr"] = entry(err_bytes, err_total)
+            resp["stderr"] = entry(build.stderr, err_bytes, err_total)
         return resp
 
     @app.post("/builds/{build_id}/wait")

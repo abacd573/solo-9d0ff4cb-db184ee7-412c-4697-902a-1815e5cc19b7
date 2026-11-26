@@ -4,6 +4,7 @@ The sample worker is a real subprocess tree; these tests exercise genuine
 SIGTERM/SIGKILL behaviour, /proc group liveness and pipe EOF handling.
 Grace periods are deliberately short to keep the suite fast.
 """
+import threading
 import time
 
 from conftest import _wait_state
@@ -211,3 +212,98 @@ def test_cancel_after_finish_returns_terminal_state(client, build_id):
     resp = client.post(f"/builds/{build_id}/cancel")
     # A finished build stays finished; no state corruption.
     assert resp.json()["state"] == "succeeded"
+
+
+def test_very_short_build_is_read_to_eof_before_terminal(client, build_id):
+    """A build that exits almost immediately must still be fully captured."""
+    start(client, build_id, scenarios=[], grace=1.0, duration=0.15)
+    snap = _wait_state(client, build_id, "succeeded", timeout=15.0)
+    assert snap["leader_exit"]["kind"] == "exit"
+    assert snap["leader_exit"]["code"] == 0
+    logs = client.get(f"/builds/{build_id}/logs").json()
+    # The full short output made it, both streams drained to EOF (complete).
+    assert "build started" in logs["stdout"]["text"]
+    assert "build exiting with code 0" in logs["stdout"]["text"]
+    assert "READY" in logs["stdout"]["text"]
+    assert logs["stdout"]["complete"] is True
+    assert logs["stderr"]["complete"] is True
+    assert logs["stdout"]["incomplete"] is False
+
+
+def test_chatty_flood_does_not_starve_peer_build(client, build_id):
+    """While one build floods, the peer's fresh logs stay queryable."""
+    flood_id = build_id + "-flood"
+    peer_id = build_id + "-peer"
+    start(client, flood_id, scenarios=["chatty"], grace=2.0, duration=60.0)
+    start(client, peer_id, scenarios=[], grace=1.0, duration=60.0)
+    wait_running(client, peer_id)
+
+    # Let the flood build build up a large backlog and keep producing.
+    time.sleep(1.5)
+    flood_mid = client.get(
+        f"/builds/{flood_id}/logs?stream=stdout"
+    ).json()["stdout"]
+    assert "chatty-stdout" in flood_mid["text"]
+
+    # The peer's heartbeat output is observable *while the flood is ongoing*:
+    # the shared pump must round-robin instead of letting the flooder hog the
+    # single stdout reader thread.
+    observed = False
+    deadline = time.monotonic() + 6.0
+    first_total = None
+    while time.monotonic() < deadline:
+        peer_logs = client.get(
+            f"/builds/{peer_id}/logs?stream=stdout"
+        ).json()["stdout"]
+        total = peer_logs["total_bytes"]
+        if first_total is None:
+            first_total = total
+        if "heartbeat" in peer_logs["text"] and total > first_total:
+            observed = True
+            break
+        time.sleep(0.1)
+    assert observed, "peer build logs did not advance during the flood"
+
+    # Both streams of both builds are still complete (no read errors).
+    for bid in (flood_id, peer_id):
+        logs = client.get(f"/builds/{bid}/logs").json()
+        assert logs["stdout"]["complete"] is True
+        assert logs["stderr"]["complete"] is True
+
+    # Cleanup: the flooder honours SIGTERM and ends cleanly.  Exact 32 KiB
+    # truncation is covered by test_noisy_teardown_tails_are_split_and_capped;
+    # here we only assert the tail never exceeds the limit and stays complete.
+    client.post(f"/builds/{flood_id}/cancel")
+    client.post(f"/builds/{peer_id}/cancel")
+    flood_snap = _wait_state(client, flood_id, "cancelled", timeout=20.0)
+    _wait_state(client, peer_id, "cancelled", timeout=20.0)
+    assert flood_snap["cancellation"]["forced"] is False
+    final = client.get(f"/builds/{flood_id}/logs?stream=stdout").json()["stdout"]
+    assert final["retained_bytes"] <= 32 * 1024
+    assert final["complete"] is True
+    assert "chatty-stdout" in final["text"]
+
+
+def test_service_keeps_only_two_log_threads_under_parallel_builds(client, build_id):
+    """N parallel builds must not create 2*N reader threads."""
+    ids = [f"{build_id}-p{i}" for i in range(4)]
+    for bid in ids:
+        start(client, bid, scenarios=[], grace=1.0, duration=60.0)
+    for bid in ids:
+        wait_running(client, bid)
+    pump_threads = sorted(
+        t.name for t in threading.enumerate() if t.name.startswith("log-pump-")
+    )
+    assert pump_threads == ["log-pump-stderr", "log-pump-stdout"]
+    # One supervisor thread per build still exists.
+    supervisors = [
+        t.name
+        for t in threading.enumerate()
+        if t.name.endswith("-supervisor")
+        and any(t.name.startswith(bid) for bid in ids)
+    ]
+    assert len(supervisors) == 4
+    for bid in ids:
+        client.post(f"/builds/{bid}/cancel")
+    for bid in ids:
+        _wait_state(client, bid, "cancelled", timeout=20.0)

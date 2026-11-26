@@ -15,6 +15,10 @@ class TailBuffer:
         self._size = 0
         self._total = 0  # total bytes ever appended (pre-truncation counter)
         self._lock = threading.Lock()
+        # Set when the pipe could not be read to EOF (read error).  Already
+        # retained bytes stay available; queries flag the stream as incomplete.
+        self._incomplete = False
+        self._error: str | None = None
 
     def append(self, data: bytes) -> None:
         if not data:
@@ -24,6 +28,12 @@ class TailBuffer:
             self._size += len(data)
             self._total += len(data)
             self._trim_locked()
+
+    def mark_incomplete(self, error: str | None = None) -> None:
+        with self._lock:
+            self._incomplete = True
+            if error is not None:
+                self._error = error
 
     def _trim_locked(self) -> None:
         while self._size > self._max_bytes and len(self._chunks) > 1:
@@ -46,6 +56,11 @@ class TailBuffer:
         """Return (retained tail bytes, total bytes ever written)."""
         with self._lock:
             return b"".join(self._chunks), self._total
+
+    def status(self) -> tuple[bool, str | None]:
+        """Return (incomplete, error text) for the stream."""
+        with self._lock:
+            return self._incomplete, self._error
 
     @property
     def max_bytes(self) -> int:

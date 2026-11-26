@@ -3,12 +3,16 @@
 A *build* is a process group created with ``start_new_session=True``.  One
 supervisor thread per build owns the whole lifecycle:
 
-* pumps stdout/stderr through separate 32 KiB tail buffers (reading continues
-  for as long as any group member holds the pipe open);
+* registers stdout/stderr with the service-wide :class:`~app.pump.LogPump`
+  (the whole service uses only two reader threads, one per stream, instead of
+  two threads per build); data lands in separate 32 KiB tail buffers and
+  reading continues for as long as any group member holds the pipe open;
 * waits for either natural group exit or a cancellation request;
 * on cancellation: notifies the whole group (SIGTERM), waits out a grace
   period, then force-kills survivors (SIGKILL);
-* finishes only after the whole group has exited *and* both pipes reached EOF.
+* finishes only after the whole group has exited *and* every pipe that did not
+  hit a read error reached EOF.  A failed read keeps the bytes already read,
+  marks the stream incomplete, and never blocks terminal reporting.
 
 Cancellation is idempotent: the API may be called any number of times but the
 shutdown sequence runs exactly once, and every caller observes the same
@@ -19,7 +23,6 @@ from __future__ import annotations
 import fcntl
 import logging
 import os
-import select
 import signal
 import subprocess
 import sys
@@ -32,13 +35,14 @@ from typing import Optional
 
 from .buffers import TailBuffer
 from .procfs import group_alive, group_pids
+from .pump import Channel, LogPump
 from .reaper import Reaper, describe_status
 
 logger = logging.getLogger("buildsvc.build")
 
 TAIL_MAX = 32 * 1024
 POLL_INTERVAL = 0.05
-READER_JOIN_TIMEOUT = 10.0
+PIPE_DRAIN_TIMEOUT = 10.0
 KILL_WAIT_TIMEOUT = 10.0
 READY_TIMEOUT = 15.0
 READY_MARKER = b"READY"
@@ -73,6 +77,7 @@ class Build:
     scenario: str
     command: list[str]
     reaper: Reaper
+    pump: LogPump
     grace_default: float = 5.0
     stdout: TailBuffer = field(default_factory=lambda: TailBuffer(TAIL_MAX))
     stderr: TailBuffer = field(default_factory=lambda: TailBuffer(TAIL_MAX))
@@ -87,6 +92,11 @@ class Build:
 
     def __post_init__(self) -> None:
         self._proc: Optional[subprocess.Popen] = None
+        # Keep the detached raw FileIO objects alive for the whole build: if
+        # they are garbage collected their destructors close the pipe fds,
+        # which the shared log pump only holds as bare integers.  The pump
+        # closes the fds itself on EOF/error; until then these references must
+        # stay reachable.
         self._out_raw = None
         self._err_raw = None
         self._out_fd: Optional[int] = None
@@ -97,8 +107,15 @@ class Build:
         self._ready_count = 0
         self._done_event = threading.Event()
         self._supervisor: Optional[threading.Thread] = None
-        self._stdout_thread: Optional[threading.Thread] = None
-        self._stderr_thread: Optional[threading.Thread] = None
+        # Per-pipe completion: EOF means fully drained; a read error instead
+        # marks the buffer incomplete.  Terminal state waits only on EOF, so a
+        # broken pipe never hangs shutdown while other pipes keep collecting.
+        self._eof: dict[str, threading.Event] = {
+            "stdout": threading.Event(),
+            "stderr": threading.Event(),
+        }
+        self._incomplete: dict[str, bool] = {"stdout": False, "stderr": False}
+        self._completion_lock = threading.Lock()
 
     # ------------------------------------------------------------------ start
     def start(self) -> None:
@@ -115,81 +132,94 @@ class Build:
         # Detach the Python buffered wrappers and read at the OS level instead:
         # BufferedReader.read() on a pipe performs an internal readahead that
         # asks for more bytes than are currently available and blocks inside
-        # pipe_read until EOF, so a reader thread would observe nothing while
-        # the process is alive even though data is sitting in the pipe.
-        # select + non-blocking os.read returns data as soon as it arrives.
+        # pipe_read until EOF, so a reader would observe nothing while the
+        # process is alive even though data is sitting in the pipe.
+        # The shared LogPump uses select + non-blocking os.read, which returns
+        # data as soon as it arrives.  The raw objects stay referenced on this
+        # Build so GC cannot close the fds out from under the pump.
         self._out_raw = self._proc.stdout.detach()
         self._err_raw = self._proc.stderr.detach()
         self._out_fd = self._out_raw.fileno()
         self._err_fd = self._err_raw.fileno()
         _set_nonblocking(self._out_fd)
         _set_nonblocking(self._err_fd)
-        self._stdout_thread = threading.Thread(
-            target=self._pump,
-            args=(self._out_fd, self._out_raw, self.stdout, "stdout", True),
-            name=f"{self.build_id}-stdout",
-            daemon=True,
+        self.pump.register(
+            Channel(
+                fd=self._out_fd,
+                label=f"{self.build_id}-stdout",
+                on_data=self._on_stdout_data,
+                on_eof=lambda: self._on_pipe_eof("stdout"),
+                on_error=lambda exc: self._on_pipe_error("stdout", exc),
+                stream="stdout",
+                on_finish=lambda: self._release_raw("stdout"),
+            )
         )
-        self._stderr_thread = threading.Thread(
-            target=self._pump,
-            args=(self._err_fd, self._err_raw, self.stderr, "stderr", False),
-            name=f"{self.build_id}-stderr",
-            daemon=True,
+        self.pump.register(
+            Channel(
+                fd=self._err_fd,
+                label=f"{self.build_id}-stderr",
+                on_data=self.stderr.append,
+                on_eof=lambda: self._on_pipe_eof("stderr"),
+                on_error=lambda exc: self._on_pipe_error("stderr", exc),
+                stream="stderr",
+                on_finish=lambda: self._release_raw("stderr"),
+            )
         )
-        self._stdout_thread.start()
-        self._stderr_thread.start()
         self._supervisor = threading.Thread(
             target=self._supervise, name=f"{self.build_id}-supervisor", daemon=True
         )
         self._supervisor.start()
 
-    def _pump(self, fd: int, raw, buffer: TailBuffer, label: str, watch_ready: bool) -> None:
-        """Drain one pipe into its tail buffer until EOF.
+    def _release_raw(self, label: str) -> None:
+        """The pump has closed this pipe fd.
 
-        Uses select + non-blocking os.read so data is delivered immediately
-        instead of being held by buffered-reader readahead for the pipe's
-        lifetime.  Returns only when every writer closed the pipe (EOF),
-        which is why the supervisor joins these threads before reporting the
-        build as finished.
+        Flip the retained FileIO to ``closefd=False`` so that when this Build
+        is eventually garbage collected the wrapper cannot close the (possibly
+        already reused) fd number a second time.
         """
-        try:
-            while True:
-                ready, _, _ = select.select([fd], [], [], 1.0)
-                if not ready:
-                    continue
-                try:
-                    data = os.read(fd, 65536)
-                except BlockingIOError:
-                    continue
-                except OSError as exc:
-                    logger.warning(
-                        "read error on %s of %s: %s", label, self.build_id, exc
-                    )
-                    return
-                if not data:
-                    return  # EOF: all group members closed this stream
-                buffer.append(data)
-                if watch_ready and not self._ready_event.is_set():
-                    # Count READY markers seen across the whole stream so that
-                    # every group member (leader plus any same-group children)
-                    # must announce readiness.  A member only prints READY after
-                    # installing its own SIGTERM handler, so signalling cannot
-                    # hit a process still running with default disposition.
-                    new_markers = data.count(READY_MARKER)
-                    if new_markers:
-                        with self._ready_lock:
-                            self._ready_count += new_markers
-                        if self._is_group_ready():
-                            self._ready_event.set()
-        except Exception:  # pragma: no cover - defensive
-            logger.exception("log pump failed on %s of %s", label, self.build_id)
-        finally:
+        raw = self._out_raw if label == "stdout" else self._err_raw
+        if raw is not None:
             try:
-                raw.close()  # closes the fd exactly once
-            except OSError:  # pragma: no cover
+                raw.closefd = False
+            except (AttributeError, ValueError):  # pragma: no cover
                 pass
-            # If the process dies before printing READY unblock any waiter.
-            self._ready_event.set()
+
+    # ------------------------------------------------------- pump pipe events
+    def _on_stdout_data(self, data: bytes) -> None:
+        self.stdout.append(data)
+        if self._ready_event.is_set():
+            return
+        # Count READY markers seen across the whole stream so that every group
+        # member (leader plus any same-group children) must announce
+        # readiness.  A member only prints READY after installing its own
+        # SIGTERM handler, so signalling cannot hit a process still running
+        # with default disposition.
+        new_markers = data.count(READY_MARKER)
+        if new_markers:
+            with self._ready_lock:
+                self._ready_count += new_markers
+            if self._is_group_ready():
+                self._ready_event.set()
+
+    def _on_pipe_eof(self, label: str) -> None:
+        # The pump already closed the fd.  If the process died before printing
+        # READY, unblock any cancellation waiter.
+        self._eof[label].set()
+        self._ready_event.set()
+
+    def _on_pipe_error(self, label: str, exc: OSError) -> None:
+        # Keep everything already read; flag the stream as incomplete and let
+        # the other pipe (and every other build) keep collecting normally.
+        buffer = self.stdout if label == "stdout" else self.stderr
+        buffer.mark_incomplete(error=str(exc))
+        with self._completion_lock:
+            self._incomplete[label] = True
+        logger.warning(
+            "build %s: %s log stream incomplete after read error: %s",
+            self.build_id, label, exc,
+        )
+        self._eof[label].set()
+        self._ready_event.set()
 
     # ------------------------------------------------------------- supervision
     def _is_group_ready(self) -> bool:
@@ -217,10 +247,28 @@ class Build:
                     break
                 self._cancel_event.wait(POLL_INTERVAL)
 
-            # Whole group is gone: wait for the pipes to reach EOF so that all
-            # output, including teardown errors, is captured before reporting.
-            self._join_reader(self._stdout_thread)
-            self._join_reader(self._stderr_thread)
+            # Whole group is gone: wait for each pipe that did not fail to
+            # reach EOF, so all output (including teardown errors) is captured
+            # before reporting a terminal state.  A build that exits straight
+            # after startup is covered the same way: its short output is read
+            # to the end before _finalize() runs.  A stream that hit a read
+            # error is marked incomplete instead of waited on, so one broken
+            # pipe can never hang the build while the other keeps collecting.
+            for label in ("stdout", "stderr"):
+                if self._incomplete.get(label):
+                    continue
+                if not self._eof[label].wait(timeout=PIPE_DRAIN_TIMEOUT):
+                    logger.warning(
+                        "build %s: %s did not reach EOF within %ss; "
+                        "marking stream incomplete",
+                        self.build_id, label, PIPE_DRAIN_TIMEOUT,
+                    )
+                    buffer = self.stdout if label == "stdout" else self.stderr
+                    buffer.mark_incomplete(
+                        error="EOF not observed before drain timeout"
+                    )
+                    with self._completion_lock:
+                        self._incomplete[label] = True
         except Exception:
             logger.exception("supervisor crashed for %s", self.build_id)
             self.error = "supervisor error: " + traceback_text()
@@ -272,10 +320,6 @@ class Build:
                 return
             time.sleep(POLL_INTERVAL)
         self.cancel.note = "group still visible in /proc after SIGKILL wait"
-
-    def _join_reader(self, thread: Optional[threading.Thread]) -> None:
-        if thread is not None:
-            thread.join(timeout=READER_JOIN_TIMEOUT)
 
     def _finalize(self) -> None:
         raw = self.reaper.exit_status(self.pid) if self.pid is not None else None
@@ -397,8 +441,16 @@ class BuildManager:
     def __init__(self, reaper: Reaper, worker_path: Path) -> None:
         self._reaper = reaper
         self._worker_path = worker_path
+        # One service-wide multiplexer: exactly two reader threads regardless
+        # of how many builds run concurrently.
+        self._pump = LogPump()
+        self._pump.start()
         self._builds: dict[str, Build] = {}
         self._lock = threading.Lock()
+
+    @property
+    def pump(self) -> LogPump:
+        return self._pump
 
     def create(
         self, scenario: list[str], grace_default: float, name: Optional[str]
@@ -410,6 +462,7 @@ class BuildManager:
             scenario="+".join(scenario),
             command=command,
             reaper=self._reaper,
+            pump=self._pump,
             grace_default=grace_default,
         )
         with self._lock:
@@ -437,3 +490,6 @@ class BuildManager:
             build.force_cancel(grace_seconds=1.0)
         for build in self._builds.values():
             build.wait_done(timeout=KILL_WAIT_TIMEOUT + 5)
+        # All builds have drained (or marked their pipes incomplete) first, so
+        # the pump threads have no registered channels left when they stop.
+        self._pump.shutdown()
